@@ -46,6 +46,7 @@ RUN pip install \
   transformers \
   idna==3.10 \
   requests==2.32.3 \
+  segment-anything \
   pandas
 
 ## Compile & install patched open-vdb (Need open-vdb 12.0 that exposes Int8Grid to python)
