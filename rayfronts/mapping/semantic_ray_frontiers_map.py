@@ -721,6 +721,12 @@ class SemanticRayFrontiersMap(SemanticRGBDMapping):
       mask = min_cost.isfinite()
       min_cost = min_cost[mask]
       min_cost_ind = min_cost_ind[mask]
+      # Matching is complete. These dense MxN intermediates are no longer
+      # needed; retain the same arithmetic and matching results, not their
+      # storage, while filtering and tracing the selected rays.
+      del cost_matrix, frontier_dir, dot_prod, dist
+      if not self.zero_depth_mode:
+        del ortho_dist
       ray_orig = ray_orig[mask, :]
       ray_dir = ray_dir[mask, :]
       ray_feat = ray_feat[mask, :]
@@ -733,9 +739,9 @@ class SemanticRayFrontiersMap(SemanticRGBDMapping):
 
         # We select the end point for each ray which is the closest point to
         # the selected frontier on that ray.
-        closest_pts = closest_pts[:, mask, :]
-        closest_pts = closest_pts[min_cost_ind, torch.arange(
-          min_cost_ind.shape[0], device=self.device)]
+        # Paired indices select exactly the same K points without first
+        # allocating an MxKx3 copy (several GiB in long VLFM runs).
+        closest_pts = closest_pts[min_cost_ind, mask.nonzero(as_tuple=True)[0]]
 
         if self.max_depth_sensing > 0:
           max_dist = self.max_depth_sensing * 3
