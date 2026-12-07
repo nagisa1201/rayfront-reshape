@@ -20,6 +20,7 @@ Typical usage example:
 import os
 import threading
 import queue
+import time
 from typing_extensions import override, deprecated
 from typing import Tuple, Union
 from collections import OrderedDict
@@ -74,7 +75,8 @@ class Ros2Subscriber(PosedRgbdDataset):
                intrinsics_file = None,
                src_coord_system = "flu",
                frame_skip = 0,
-               interp_mode="bilinear"):
+               interp_mode="bilinear",
+               frame_queue_size: int = 1):
     """
 
     There can be two sources of depth:
@@ -105,11 +107,19 @@ class Ros2Subscriber(PosedRgbdDataset):
         system in r/l u/d f/b in any order. (e.g, rdf, flu, rfu)
       frame_skip: See base.
       interp_mode: See base.
+      frame_queue_size: Maximum number of synchronized frames waiting for the
+        consumer. When full, discard the oldest complete frame, never individual
+        RGB/depth/pose messages. The default (1) keeps the newest eligible frame
+        under load; 0 restores the original unbounded FIFO for offline replay.
     """
     super().__init__(rgb_resolution=rgb_resolution,
                      depth_resolution=depth_resolution,
                      frame_skip=frame_skip,
                      interp_mode=interp_mode)
+
+    if (isinstance(frame_queue_size, bool) or
+        not isinstance(frame_queue_size, int) or frame_queue_size < 0):
+      raise ValueError("frame_queue_size must be a non-negative integer")
 
     if point_cloud_topic is not None and disparity_topic is not None:
       raise ValueError("You cannot set both the point cloud topic and "
@@ -162,7 +172,15 @@ class Ros2Subscriber(PosedRgbdDataset):
       if t is not None:
         self._subs[msg_str] = message_filters.Subscriber(
           self._rosnode, msg_str_to_type[msg_str], t, qos_profile = 10)
-    self._frame_msgs_queue = queue.Queue()
+    self._frame_msgs_queue = queue.Queue(maxsize=frame_queue_size)
+    self._frames_enqueued = 0
+    self._frames_dropped = 0
+    self._frames_dequeued = 0
+    self._last_queue_log = None
+    logger.info("[FrameQueue] max_pending=%d policy=%s frame_skip=%d",
+                frame_queue_size,
+                "drop_oldest" if frame_queue_size else "unbounded_fifo",
+                self.frame_skip)
 
     self._time_sync = message_filters.ApproximateTimeSynchronizer(
       list(self._subs.values()), queue_size = 10, slop = 0.01,
@@ -223,20 +241,46 @@ class Ros2Subscriber(PosedRgbdDataset):
 
   def _buffer_frame_msgs(self, *msgs):
     if self.frame_skip <= 0 or self.f % (self.frame_skip+1) == 0:
-      self._frame_msgs_queue.put(msgs)
+      frame = (msgs, time.monotonic())
+      try:
+        self._frame_msgs_queue.put_nowait(frame)
+      except queue.Full:
+        # SingleThreadedExecutor is the only producer. The consumer may have
+        # emptied the queue since put_nowait; never block the ROS callback.
+        try:
+          self._frame_msgs_queue.get_nowait()
+          self._frames_dropped += 1
+        except queue.Empty:
+          pass
+        self._frame_msgs_queue.put_nowait(frame)
+      self._frames_enqueued += 1
     self.f += 1
 
   def __iter__(self):
     while True:
-      msgs = None
+      frame = None
       try:
-        msgs = self._frame_msgs_queue.get(block=True, timeout=2)
+        frame = self._frame_msgs_queue.get(block=True, timeout=2)
       except queue.Empty:
         if not self._shutdown_event.is_set():
           continue
 
-      if msgs is None:
+      if frame is None:
         return
+
+      msgs, queued_at = frame
+      now = time.monotonic()
+      self._frames_dequeued += 1
+      if self._last_queue_log is None or now - self._last_queue_log >= 5:
+        stamp = msgs[0].header.stamp
+        # Queue wait uses a monotonic wall clock. The sensor stamp is logged
+        # separately: ROS simulation time must not be subtracted from wall time.
+        logger.info("[FrameQueue] enqueued=%d dequeued=%d dropped=%d "
+                    "pending=%d wait_wall_s=%.3f source_stamp_s=%.9f",
+                    self._frames_enqueued, self._frames_dequeued,
+                    self._frames_dropped, self._frame_msgs_queue.qsize(),
+                    now - queued_at, stamp.sec + stamp.nanosec * 1e-9)
+        self._last_queue_log = now
 
       msgs = dict(zip(self._subs.keys(), msgs))
 
